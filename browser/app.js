@@ -49,6 +49,9 @@
     let clockSyncInterval = null;
     let chartRenderInterval = null;
     let uiUpdateInterval = null;
+    let inboundStatsInterval = null;
+    const prevInbound = new Map();      // stream_id -> previous cumulative counters
+    let inboundTick = 0;
     // REMOVED: decodeStatsInterval — no longer needed since we get decode
     // timing from requestVideoFrameCallback metadata.processingDuration
 
@@ -127,6 +130,83 @@
         }
     }
 
+    // Per-second deltas from inbound-rtp stats. Everything here is measured
+    // by the browser, so it needs no clock sync. Chrome-only fields are
+    // skipped when absent.
+    async function pollInboundStats() {
+        if (!webrtc) return;
+        inboundTick++;
+        for (const [streamId, pc] of webrtc.peerConnections) {
+            const tracker = latencyTrackers.get(streamId);
+            if (!tracker) continue;
+            let report;
+            try { report = await pc.getStats(); } catch (e) { continue; }
+
+            let inb = null, rtt = null;
+            report.forEach(r => {
+                if (r.type === 'inbound-rtp' && r.kind === 'video') inb = r;
+                if (r.type === 'candidate-pair' && r.nominated && r.currentRoundTripTime != null) {
+                    rtt = r.currentRoundTripTime * 1000;
+                }
+            });
+            if (!inb) continue;
+
+            const cur = {
+                jbDelay: inb.jitterBufferDelay, jbCount: inb.jitterBufferEmittedCount,
+                asmTime: inb.totalAssemblyTime, asmCount: inb.framesAssembledFromMultiplePackets,
+                decTime: inb.totalDecodeTime, decCount: inb.framesDecoded,
+                ifd: inb.totalInterFrameDelay, ifdSq: inb.totalSquaredInterFrameDelay,
+                procDelay: inb.totalProcessingDelay,
+                dropped: inb.framesDropped || 0, freezes: inb.freezeCount || 0,
+                nack: inb.nackCount || 0, lost: inb.packetsLost || 0,
+                recv: inb.framesReceived || 0,
+            };
+            const prev = prevInbound.get(streamId);
+            prevInbound.set(streamId, cur);
+            if (!prev) continue;
+
+            const per = (dSum, dN) => (dN > 0 && dSum != null && !Number.isNaN(dSum))
+                ? (dSum / dN) * 1000 : null;
+            const dDec = cur.decCount - prev.decCount;
+            const gapMean = per(cur.ifd - prev.ifd, dDec);
+            let gapSd = null;
+            if (dDec > 1 && cur.ifdSq != null && gapMean != null) {
+                const m = (cur.ifd - prev.ifd) / dDec;                    // s
+                const v = (cur.ifdSq - prev.ifdSq) / dDec - m * m;        // s^2
+                gapSd = Math.sqrt(Math.max(0, v)) * 1000;
+            }
+            const s = {
+                jb: per(cur.jbDelay - prev.jbDelay, cur.jbCount - prev.jbCount),
+                asm: per(cur.asmTime - prev.asmTime, cur.asmCount - prev.asmCount),
+                dec: per(cur.decTime - prev.decTime, dDec),
+                proc: per(cur.procDelay - prev.procDelay, dDec),
+                gapMean, gapSd,
+            };
+            tracker.setInboundStats(s);
+
+            const card = streamCards.get(streamId);
+            if (card) {
+                const d = tracker.detail;
+                const set = (sel, t) => { const el = card.querySelector(sel); if (el) el.textContent = t; };
+                set('.jb-val', `${d.jb.toFixed(1)} ms`);
+                set('.asm-val', `${d.asm.toFixed(1)} ms`);
+                set('.disp-val', `${d.disp.toFixed(1)} ms`);
+                set('.gap-val', `${d.gapSd.toFixed(1)} ms`);
+            }
+
+            // Pasteable summary every 5 s
+            if (inboundTick % 5 === 0) {
+                const f = v => (v == null ? '--' : v.toFixed(1));
+                console.log(`[RXSTATS] ${streamId}: jb=${f(s.jb)}ms asm=${f(s.asm)}ms ` +
+                    `dec=${f(s.dec)}ms proc(recv->decoded)=${f(s.proc)}ms ` +
+                    `disp=${f(tracker.detail.disp)}ms gap mean=${f(gapMean)} sd=${f(gapSd)}ms | ` +
+                    `dFrames recv=${cur.recv - prev.recv} dec=${dDec} drop=${cur.dropped - prev.dropped} ` +
+                    `freeze=${cur.freezes - prev.freezes} nack=${cur.nack - prev.nack} ` +
+                    `lost=${cur.lost - prev.lost} | ice-rtt=${f(rtt)}ms`);
+            }
+        }
+    }
+
     function startIntervals() {
         // Clock sync ping/pong
         clockSyncInterval = setInterval(() => {
@@ -146,6 +226,9 @@
         // UI stats update
         uiUpdateInterval = setInterval(updateFooterStats, UI_UPDATE_INTERVAL);
 
+        // Receiver-side stats (splits the Render bucket), 1 Hz
+        inboundStatsInterval = setInterval(pollInboundStats, 1000);
+
         // REMOVED: decodeStatsInterval polling — decode time now comes from
         // requestVideoFrameCallback metadata.processingDuration (per-frame,
         // more accurate, and doesn't require polling RTCPeerConnection stats)
@@ -155,6 +238,9 @@
         if (clockSyncInterval) clearInterval(clockSyncInterval);
         if (chartRenderInterval) clearInterval(chartRenderInterval);
         if (uiUpdateInterval) clearInterval(uiUpdateInterval);
+        if (inboundStatsInterval) clearInterval(inboundStatsInterval);
+        inboundStatsInterval = null;
+        prevInbound.clear();
         clockSyncInterval = null;
         chartRenderInterval = null;
         uiUpdateInterval = null;

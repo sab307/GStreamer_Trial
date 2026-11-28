@@ -28,6 +28,7 @@ from gst_pipeline import GstPipelineBuilder, CODEC_CONFIG
 from ros2_bridge import ROS2CameraBridge
 from webrtc_sender import WebRTCSender
 from timestamp import TimestampTracker
+from thread_registry import REGISTRY, set_os_thread_name
 
 logging.basicConfig(
     level=logging.INFO,
@@ -160,6 +161,9 @@ class VideoSenderApp:
         """
         self._running = True
 
+        # Export thread->stream/receiver mapping for the separate monitor.py
+        REGISTRY.start()
+
         # Step 1: Set the event loop on webrtc_sender BEFORE starting pipelines.
         # GStreamer's on-negotiation-needed and on-ice-candidate fire from
         # the GLib thread. They need self.loop to send via WebSocket.
@@ -191,7 +195,11 @@ class VideoSenderApp:
         self.setup()
 
         # Start GLib main loop in a thread (required for GStreamer)
-        glib_thread = threading.Thread(target=self.glib_loop.run, daemon=True)
+        def run_glib():
+            set_os_thread_name("glib-loop")
+            self.glib_loop.run()
+
+        glib_thread = threading.Thread(target=run_glib, daemon=True)
         glib_thread.start()
 
         # Run async event loop
@@ -213,6 +221,7 @@ class VideoSenderApp:
             pipeline.set_state(Gst.State.NULL)
             logger.info(f"Pipeline stopped: {stream_id}")
 
+        REGISTRY.stop()
         self.ros2_bridge.shutdown()
         self.glib_loop.quit()
         logger.info("Shutdown complete")

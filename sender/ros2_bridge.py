@@ -8,6 +8,8 @@ import logging
 import numpy as np
 from typing import Dict, Callable, Optional
 
+from thread_registry import REGISTRY, set_os_thread_name
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -74,6 +76,7 @@ class ROS2CameraBridge:
 
     def _spin_loop(self):
         """Spin the ROS2 node continuously in a background thread."""
+        set_os_thread_name("ros-spin")
         try:
             rclpy.spin(self._node)
         except Exception as e:
@@ -82,6 +85,7 @@ class ROS2CameraBridge:
     def _on_image(self, msg, topic: str):
         """Handle incoming ROS2 Image message."""
         capture_ts = time.monotonic_ns()
+        cpu_t0 = time.thread_time()   # CPU monitor: per-topic share of the shared spin thread
         self._jitter_probe_begin(msg, topic, capture_ts)
 
         try:
@@ -121,6 +125,7 @@ class ROS2CameraBridge:
             logger.error(f"Error processing image from {topic}: {e}")
         finally:
             self._jitter_probe_end(topic)
+            REGISTRY.add_ros_cpu(topic, time.thread_time() - cpu_t0)
 
     # ---- TEMP DEBUG: frame-arrival jitter (remove after diagnosis) ----
     def _jitter_probe_begin(self, msg, topic: str, now_ns: int):

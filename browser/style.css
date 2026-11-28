@@ -375,6 +375,18 @@ main {
     font-weight: 700;
 }
 
+.latency-breakdown.detail {
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border-color);
+}
+
+.latency-breakdown.detail .breakdown-value {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
 .encode-val { color: var(--graph-encode); }
 .pkt-val { color: var(--graph-packetize); }
 .net-val { color: var(--graph-network); }

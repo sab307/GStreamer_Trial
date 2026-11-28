@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 
+
 # ---- Python ----
 __pycache__/
 *.py[cod]
@@ -68,6 +69,7 @@ coverage/
 logs/
 tmp/
 *.tmp
+sender/monitorlogs/
 
 # ---- Editors and OS ----
 .vscode/*

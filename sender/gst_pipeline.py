@@ -14,6 +14,8 @@ from gi.repository import Gst, GstWebRTC, GstSdp, GLib
 import time
 import logging
 
+from thread_registry import REGISTRY
+
 logger = logging.getLogger(__name__)
 
 # Codec configuration: encoder element, RTP payloader, caps
@@ -51,6 +53,7 @@ CODEC_CONFIG = {
             "speed-preset": 1,     # ultrafast
             "bitrate": 2000,
             "key-int-max": 30,
+            "threads": 2,          # default 0 = auto (~14 workers/stream); see MONITOR_LOG_GUIDE.md
         },
         "payloader": "rtph264pay",
         "payloader_props": {
@@ -110,6 +113,7 @@ class GstPipelineBuilder:
         self._encode_time_ema = 0.0      # EMA of encode time (ms)
         self._packetize_time_ema = 0.0   # EMA of packetize time (ms)
         self._probe_frame_count = 0      # frames seen by probes (for initial averaging)
+        self._enc_thread_registered = False  # CPU monitor: encode thread mapped?
         self._frame_counter = 0
         self._push_ok_count = 0
         self._push_err_count = 0
@@ -335,6 +339,14 @@ class GstPipelineBuilder:
             "tee_pad": tee_pad,
             "sink_pad": sink_pad,
         }
+        # CPU monitor: the queue's src thread pushes RTP into webrtcbin
+        # (RTP/SRTP/UDP send) for this receiver. Map it on the first buffer.
+        def map_send_thread(pad, info, rid=receiver_id):
+            REGISTRY.register_current_thread("send", self.stream_id, rid)
+            return Gst.PadProbeReturn.REMOVE
+
+        queue.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, map_send_thread)
+
         for element in (queue, capsfilter, webrtcbin):
             element.sync_state_with_parent()
         logger.info(f"Added WebRTC branch for receiver {receiver_id}")
@@ -346,6 +358,7 @@ class GstPipelineBuilder:
         if not branch:
             return
 
+        REGISTRY.unregister_receiver(self.stream_id, receiver_id)
         branch["tee_pad"].unlink(branch["queue"].get_static_pad("sink"))
         self.rtp_tee.release_request_pad(branch["tee_pad"])
         branch["capsfilter"].get_static_pad("src").unlink(branch["sink_pad"])
@@ -486,6 +499,12 @@ class GstPipelineBuilder:
         buf = info.get_buffer()
         if not buf:
             return Gst.PadProbeReturn.OK
+
+        if not self._enc_thread_registered:
+            # This probe runs on the stream's appsrc -> convert -> encode ->
+            # payload streaming thread; map it for the CPU monitor.
+            REGISTRY.register_current_thread("encode", stream_id)
+            self._enc_thread_registered = True
 
         now_ns = time.monotonic_ns()
         self._enc_src_last_ns = now_ns
