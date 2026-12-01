@@ -24,6 +24,7 @@ type Client struct {
 	ID         string
 	Role       string          // "sender" or "receiver"
 	Streams    []string        // stream IDs (for senders)
+	Mode       string          // "sfu" or "" (peer-to-peer), for senders
 	IceServers json.RawMessage // ICE server config from sender
 	RemoteIP   string          // real IP from WebSocket connection (for mDNS replacement)
 

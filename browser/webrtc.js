@@ -25,6 +25,12 @@ class WebRTCManager {
         this.onSenderJoined = null;        // (senderId, streams) => {}
         this.onSenderLeft = null;          // (senderId) => {}
 
+        // SFU (mediamtx) mode: video comes via WHEP instead of peer-to-peer.
+        // Default SFU address = same host as the page, port 8889; override with ?sfu=http://host:8889
+        this.sfuBase = (new URLSearchParams(location.search).get('sfu')
+            || `${location.protocol}//${location.hostname || 'localhost'}:8889`).replace(/\/$/, '');
+        this._whep = new Map();      // streamId -> { stop(): void }
+
         // State
         this._connected = false;
         this._receiverId = `browser_${Date.now().toString(36)}`;
@@ -47,6 +53,7 @@ class WebRTCManager {
         }
 
         // Clean up any existing peer connections
+        this._whepStopAll();
         for (const [streamId, pc] of this.peerConnections) {
             pc.close();
         }
@@ -113,6 +120,7 @@ class WebRTCManager {
         }
 
         // Close all peer connections
+        this._whepStopAll();
         for (const [streamId, pc] of this.peerConnections) {
             pc.close();
         }
@@ -143,15 +151,25 @@ class WebRTCManager {
                 this._handleIceCandidate(msg);
                 break;
             case 'sender_joined':
-                console.log(`[WebRTC] Sender joined: ${msg.sender_id}, streams: ${msg.streams}`);
+                console.log(`[WebRTC] Sender joined: ${msg.sender_id}, streams: ${msg.streams}, mode: ${msg.mode || 'p2p'}`);
+                if (msg.mode === 'sfu') {
+                    for (const sid of (msg.streams || [])) this._whepStart(sid);
+                }
                 if (this.onSenderJoined) {
                     this.onSenderJoined(msg.sender_id, msg.streams || []);
                 }
                 break;
             case 'sender_left':
                 console.log(`[WebRTC] Sender left: ${msg.sender_id}`);
+                this._whepStopAll();
                 if (this.onSenderLeft) {
                     this.onSenderLeft(msg.sender_id);
+                }
+                break;
+            case 'frame_ts':
+                // SFU mode: sender timing relayed through the signaling server
+                if (this.onTimestampMessage && msg.sid) {
+                    this.onTimestampMessage(msg.sid, msg);
                 }
                 break;
             case 'clock_sync_browser_response':
@@ -236,7 +254,7 @@ class WebRTCManager {
     /**
      * Create a new RTCPeerConnection for a stream.
      */
-    _createPeerConnection(streamId, senderId) {
+    _createPeerConnection(streamId, senderId, whep = false) {
         const config = {
             iceServers: this.iceServers,
             bundlePolicy: 'max-bundle',
@@ -246,7 +264,7 @@ class WebRTCManager {
 
         // ICE candidate handler
         pc.onicecandidate = (event) => {
-            if (event.candidate) {
+            if (event.candidate && !whep) {   // WHEP gathers fully before the POST
                 this._send({
                     type: 'ice_candidate',
                     stream_id: streamId,
@@ -321,6 +339,82 @@ class WebRTCManager {
         };
 
         return pc;
+    }
+
+    // ============================================================
+    //  SFU mode: WHEP (receive from mediamtx)
+    // ============================================================
+
+    /** Start (and keep alive) a WHEP session for one stream. */
+    _whepStart(streamId) {
+        if (this._whep.has(streamId)) return;
+        let stopped = false;
+        let retryTimer = null;
+        let resource = null;
+        const handle = {
+            stop: () => {
+                stopped = true;
+                clearTimeout(retryTimer);
+                const pc = this.peerConnections.get(streamId);
+                if (pc) { pc.close(); this.peerConnections.delete(streamId); }
+                this.remoteStreams.delete(streamId);
+                if (resource) { fetch(resource, { method: 'DELETE' }).catch(() => {}); }
+                if (this.onStreamRemoved) this.onStreamRemoved(streamId);
+            },
+        };
+        this._whep.set(streamId, handle);
+
+        const scheduleRetry = (why) => {
+            if (stopped) return;
+            console.warn(`[WHEP] ${streamId}: ${why}; retrying in 2s`);
+            const old = this.peerConnections.get(streamId);
+            if (old) { old.close(); this.peerConnections.delete(streamId); }
+            clearTimeout(retryTimer);
+            retryTimer = setTimeout(connectOnce, 2000);
+        };
+
+        const connectOnce = async () => {
+            if (stopped) return;
+            const pc = this._createPeerConnection(streamId, null, true);
+            this.peerConnections.set(streamId, pc);
+            pc.addTransceiver('video', { direction: 'recvonly' });
+            pc.onconnectionstatechange = () => {
+                if (this.peerConnections.get(streamId) !== pc) return;
+                if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+                    scheduleRetry(`connection ${pc.connectionState}`);
+                }
+            };
+            try {
+                await pc.setLocalDescription(await pc.createOffer());
+                await new Promise((resolve) => {
+                    if (pc.iceGatheringState === 'complete') return resolve();
+                    const t = setTimeout(resolve, 3000);
+                    pc.onicegatheringstatechange = () => {
+                        if (pc.iceGatheringState === 'complete') { clearTimeout(t); resolve(); }
+                    };
+                });
+                const res = await fetch(`${this.sfuBase}/${streamId}/whep`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/sdp' },
+                    body: pc.localDescription.sdp,
+                });
+                if (res.status !== 201 && res.status !== 200) {
+                    throw new Error(`WHEP HTTP ${res.status}`);   // 404 = sender not publishing yet
+                }
+                const loc = res.headers.get('Location');
+                if (loc) resource = new URL(loc, `${this.sfuBase}/`).href;
+                await pc.setRemoteDescription({ type: 'answer', sdp: await res.text() });
+                console.log(`[WHEP] ${streamId}: connected via ${this.sfuBase}`);
+            } catch (err) {
+                if (this.peerConnections.get(streamId) === pc) scheduleRetry(String(err));
+            }
+        };
+        connectOnce();
+    }
+
+    _whepStopAll() {
+        for (const handle of Array.from(this._whep.values())) handle.stop();
+        this._whep.clear();
     }
 
     /**
