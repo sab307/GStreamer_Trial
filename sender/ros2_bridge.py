@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 try:
     import rclpy
     from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
     from sensor_msgs.msg import Image, CompressedImage
     ROS2_AVAILABLE = True
 
@@ -61,7 +62,10 @@ class ROS2CameraBridge:
                 Image,
                 topic,
                 lambda msg, t=topic: self._on_image(msg, t),
-                10
+                # Best-effort, shallow queue: a lost DDS fragment drops that frame
+                # instead of being retransmitted and delaying every frame behind it.
+                QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                           history=HistoryPolicy.KEEP_LAST, depth=2)
             )
             logger.info(f"Subscribed to ROS2 topic: {topic}")
 

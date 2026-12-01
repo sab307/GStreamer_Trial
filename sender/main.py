@@ -186,6 +186,9 @@ class VideoSenderApp:
 
         # Export thread->stream/receiver mapping for the separate monitor.py
         REGISTRY.start()
+        if getattr(self.args, 'diag', False):
+            from diag_stats import DiagStats
+            DiagStats(self.pipeline_builders).start()
 
         # Step 1: Set the event loop on webrtc_sender BEFORE starting pipelines.
         # GStreamer's on-negotiation-needed and on-ice-candidate fire from
@@ -285,6 +288,10 @@ Examples:
         '--topics', '-t', type=str, nargs='+',
         default=None,
         help='ROS2 image topics to subscribe to (default /camera/front unless --rtsp is used)'
+    )
+    parser.add_argument(
+        '--diag', action='store_true',
+        help='Diagnostic: log per-receiver RTCP loss/RTT/NACK stats every 10 s'
     )
     parser.add_argument(
         '--rtsp', type=str, nargs='+', metavar='NAME=URL',
