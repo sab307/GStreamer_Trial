@@ -8,6 +8,8 @@ import logging
 import numpy as np
 from typing import Dict, Callable, Optional
 
+from thread_registry import REGISTRY, set_os_thread_name
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -74,6 +76,7 @@ class ROS2CameraBridge:
 
     def _spin_loop(self):
         """Spin the ROS2 node continuously in a background thread."""
+        set_os_thread_name("ros-spin")
         try:
             rclpy.spin(self._node)
         except Exception as e:
@@ -82,6 +85,8 @@ class ROS2CameraBridge:
     def _on_image(self, msg, topic: str):
         """Handle incoming ROS2 Image message."""
         capture_ts = time.monotonic_ns()
+        cpu_t0 = time.thread_time()   # CPU monitor: per-topic share of the shared spin thread
+        self._jitter_probe_begin(msg, topic, capture_ts)
 
         try:
             # Always use manual numpy conversion — cv_bridge is unreliable
@@ -118,6 +123,43 @@ class ROS2CameraBridge:
 
         except Exception as e:
             logger.error(f"Error processing image from {topic}: {e}")
+        finally:
+            self._jitter_probe_end(topic)
+            REGISTRY.add_ros_cpu(topic, time.thread_time() - cpu_t0)
+
+    # ---- TEMP DEBUG: frame-arrival jitter (remove after diagnosis) ----
+    def _jitter_probe_begin(self, msg, topic: str, now_ns: int):
+        try:
+            st = self.__dict__.setdefault("_jit", {})
+            d = st.setdefault(topic, {"last": None, "gaps": [], "ages": [], "cb": [],
+                                      "t0": None})
+            if d["last"] is not None:
+                d["gaps"].append((now_ns - d["last"]) / 1e6)
+            d["last"] = now_ns
+            d["t0"] = now_ns
+            ros_now = self._node.get_clock().now().nanoseconds
+            stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            d["ages"].append((ros_now - stamp) / 1e6)
+        except Exception:
+            pass
+
+    def _jitter_probe_end(self, topic: str):
+        try:
+            d = self._jit[topic]
+            d["cb"].append((time.monotonic_ns() - d["t0"]) / 1e6)
+            if len(d["gaps"]) >= 90:
+                g, a, c = d["gaps"], d["ages"], d["cb"]
+                n = len(g)
+                mean = sum(g) / n
+                sd = (sum((x - mean) ** 2 for x in g) / n) ** 0.5
+                logger.info(
+                    f"[JITTER] {topic}: gap mean={mean:.0f}ms sd={sd:.0f}ms "
+                    f"max={max(g):.0f}ms back-to-back(<8ms)={sum(1 for x in g if x < 8)}/{n} | "
+                    f"age(stamp->cb) mean={sum(a)/len(a):.0f}ms max={max(a):.0f}ms | "
+                    f"callback mean={sum(c)/len(c):.1f}ms max={max(c):.0f}ms")
+                d["gaps"], d["ages"], d["cb"] = [], [], []
+        except Exception:
+            pass
 
     def _start_simulated(self):
         """Start simulated camera feeds for testing without ROS2."""

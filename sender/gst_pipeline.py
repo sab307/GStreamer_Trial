@@ -14,6 +14,8 @@ from gi.repository import Gst, GstWebRTC, GstSdp, GLib
 import time
 import logging
 
+from thread_registry import REGISTRY
+
 logger = logging.getLogger(__name__)
 
 # Codec configuration: encoder element, RTP payloader, caps
@@ -24,7 +26,7 @@ CODEC_CONFIG = {
             "deadline": 1,          # realtime
             "cpu-used": 8,          # fastest encoding
             "target-bitrate": 2000000,
-            "keyframe-max-dist": 60,
+            "keyframe-max-dist": 30,
         },
         "payloader": "rtpvp8pay",
         "encoding_name": "VP8",
@@ -37,7 +39,7 @@ CODEC_CONFIG = {
             "deadline": 1,
             "cpu-used": 8,
             "target-bitrate": 2000000,
-            "keyframe-max-dist": 60,
+            "keyframe-max-dist": 30,
         },
         "payloader": "rtpvp9pay",
         "encoding_name": "VP9",
@@ -50,7 +52,8 @@ CODEC_CONFIG = {
             "tune": 4,             # zerolatency
             "speed-preset": 1,     # ultrafast
             "bitrate": 2000,
-            "key-int-max": 60,
+            "key-int-max": 30,
+            "threads": 2,          # default 0 = auto (~14 workers/stream); see MONITOR_LOG_GUIDE.md
         },
         "payloader": "rtph264pay",
         "payloader_props": {
@@ -67,7 +70,7 @@ CODEC_CONFIG = {
             "tune": 4,
             "speed-preset": 1,
             "bitrate": 2000,
-            "key-int-max": 60,
+            "key-int-max": 30,
         },
         "payloader": "rtph265pay",
         "payloader_props": {
@@ -110,6 +113,7 @@ class GstPipelineBuilder:
         self._encode_time_ema = 0.0      # EMA of encode time (ms)
         self._packetize_time_ema = 0.0   # EMA of packetize time (ms)
         self._probe_frame_count = 0      # frames seen by probes (for initial averaging)
+        self._enc_thread_registered = False  # CPU monitor: encode thread mapped?
         self._frame_counter = 0
         self._push_ok_count = 0
         self._push_err_count = 0
@@ -259,15 +263,38 @@ class GstPipelineBuilder:
         if not queue or not capsfilter or not webrtcbin:
             raise RuntimeError(f"Could not create WebRTC branch for {receiver_id}")
 
-        queue.set_property("max-size-buffers", 30)
+        # Limits are OR'd (whichever is hit first). The queue sits before
+        # webrtcbin, so packets it drops cannot be recovered by NACK.
+        #  - max-size-time bounds staleness: a stalled peer can never hold
+        #    more than ~200 ms of old video (all packets of a frame share one
+        #    timestamp, so a keyframe burst still fits).
+        #  - max-size-buffers is a safety cap on packet count so a huge burst
+        #    cannot grow the queue without bound.
+        queue.set_property("max-size-buffers", 150)
         queue.set_property("max-size-bytes", 0)
-        queue.set_property("max-size-time", 0)
+        queue.set_property("max-size-time", 200 * Gst.MSECOND)
         queue.set_property("leaky", 2)  # downstream: discard old frames for slow peers
+        # Count queue overruns (each one = packets dropped by the leaky queue).
+        overrun_state = {"count": 0, "last_log": 0.0}
+
+        def on_overrun(_queue, rid=receiver_id, state=overrun_state):
+            state["count"] += 1
+            now = time.monotonic()
+            if now - state["last_log"] >= 1.0:
+                state["last_log"] = now
+                logger.warning(f"[QUEUE] {self.stream_id}/{rid}: overrun, "
+                               f"packets dropped (overruns so far: {state['count']})")
+
+        queue.connect("overrun", on_overrun)
         capsfilter.set_property("caps", Gst.Caps.from_string(
             "application/x-rtp,media=video,"
             f"encoding-name={self.config['encoding_name']},"
             f"payload={self.config['payload_type']},"
-            f"clock-rate={self.config['clock_rate']}"
+            f"clock-rate={self.config['clock_rate']},"
+            # Advertise loss-recovery feedback so the browser can send NACK
+            # (retransmit) and PLI/FIR (keyframe) requests instead of freezing
+            # until the next periodic keyframe.
+            "rtcp-fb-nack=true,rtcp-fb-nack-pli=true,rtcp-fb-ccm-fir=true"
         ))
         webrtcbin.set_property("bundle-policy", "max-bundle")
 
@@ -289,6 +316,11 @@ class GstPipelineBuilder:
                 raise RuntimeError(f"Could not link RTP tee for {receiver_id}")
             if capsfilter.get_static_pad("src").link(sink_pad) != Gst.PadLinkReturn.OK:
                 raise RuntimeError(f"Could not link WebRTC sink for {receiver_id}")
+            # do-nack defaults to FALSE: without it webrtcbin keeps no
+            # retransmit history and ignores NACKs.
+            transceiver = sink_pad.get_property("transceiver")
+            if transceiver is not None:
+                transceiver.set_property("do-nack", True)
         except Exception:
             if tee_pad:
                 tee_pad.unlink(queue.get_static_pad("sink"))
@@ -307,6 +339,14 @@ class GstPipelineBuilder:
             "tee_pad": tee_pad,
             "sink_pad": sink_pad,
         }
+        # CPU monitor: the queue's src thread pushes RTP into webrtcbin
+        # (RTP/SRTP/UDP send) for this receiver. Map it on the first buffer.
+        def map_send_thread(pad, info, rid=receiver_id):
+            REGISTRY.register_current_thread("send", self.stream_id, rid)
+            return Gst.PadProbeReturn.REMOVE
+
+        queue.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, map_send_thread)
+
         for element in (queue, capsfilter, webrtcbin):
             element.sync_state_with_parent()
         logger.info(f"Added WebRTC branch for receiver {receiver_id}")
@@ -318,6 +358,7 @@ class GstPipelineBuilder:
         if not branch:
             return
 
+        REGISTRY.unregister_receiver(self.stream_id, receiver_id)
         branch["tee_pad"].unlink(branch["queue"].get_static_pad("sink"))
         self.rtp_tee.release_request_pad(branch["tee_pad"])
         branch["capsfilter"].get_static_pad("src").unlink(branch["sink_pad"])
@@ -405,6 +446,19 @@ class GstPipelineBuilder:
                 logger.warning(f"Push buffer returned {ret} "
                                f"(frame={self._frame_counter}, pts={running_pts}ns)")
 
+        # TEMP DEBUG: appsrc backlog (remove after diagnosis)
+        if self._frame_counter % self.fps == 0:
+            try:
+                lvl_bytes = self.appsrc.get_property("current-level-bytes")
+                try:
+                    lvl_bufs = self.appsrc.get_property("current-level-buffers")
+                except TypeError:
+                    lvl_bufs = -1
+                logger.info(f"[APPSRC-BACKLOG] {self.stream_id}: "
+                            f"{lvl_bufs} buffers, {lvl_bytes/1e6:.2f} MB queued")
+            except Exception as e:
+                logger.warning(f"[APPSRC-BACKLOG] read failed: {e}")
+
         # Periodic status
         if self._frame_counter % 300 == 0:
             logger.info(f"[FRAMES] pushed={self._frame_counter}, "
@@ -445,6 +499,12 @@ class GstPipelineBuilder:
         buf = info.get_buffer()
         if not buf:
             return Gst.PadProbeReturn.OK
+
+        if not self._enc_thread_registered:
+            # This probe runs on the stream's appsrc -> convert -> encode ->
+            # payload streaming thread; map it for the CPU monitor.
+            REGISTRY.register_current_thread("encode", stream_id)
+            self._enc_thread_registered = True
 
         now_ns = time.monotonic_ns()
         self._enc_src_last_ns = now_ns

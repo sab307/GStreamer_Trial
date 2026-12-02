@@ -39,6 +39,10 @@ class LatencyTracker {
             total: 0,
         };
 
+        // Receiver-side split of the Render bucket, filled by setInboundStats()
+        // from RTCPeerConnection.getStats() deltas (1 s window).
+        this.detail = { jb: 0, asm: 0, disp: 0, gapSd: 0, gapMean: 0 };
+
         // ── CHANGED: Replaced old decode/render tracking fields ──
         // OLD (removed):
         //   this._lastDecodeStats = { totalDecodeTime, framesDecoded, timestamp }
@@ -376,6 +380,24 @@ class LatencyTracker {
     //      gives the actual decode time for the exact frame being displayed.
 
     /**
+     * Receiver-stat split of the Render bucket.
+     *   jb   : avg jitter-buffer delay per frame (packet arrival -> handed to decoder)
+     *   asm  : avg time between first and last packet of a frame (burst / pacing)
+     *   gapSd/gapMean : std-dev / mean of decoded inter-frame delay (burstiness)
+     * "disp" is what is left of (receiveTime -> expectedDisplayTime) after
+     * jitter buffer and decode: decoder output queue + vsync/compositor wait.
+     */
+    setInboundStats(s) {
+        const keep = (v, old) => (v == null || Number.isNaN(v)) ? old : v;
+        this.detail.jb = keep(s.jb, this.detail.jb);
+        this.detail.asm = keep(s.asm, this.detail.asm);
+        this.detail.gapSd = keep(s.gapSd, this.detail.gapSd);
+        this.detail.gapMean = keep(s.gapMean, this.detail.gapMean);
+        this.detail.disp = Math.max(
+            0, this._browserLatency - this.detail.jb - this._decodeTimePerFrame);
+    }
+
+    /**
      * Update the chart rendering. Call this periodically (e.g., 10 Hz).
      */
     render() {
@@ -439,6 +461,7 @@ class LatencyTracker {
 
         return {
             current: { ...this.current },
+            detail: { ...this.detail },
             avg: avg,
             max: max,
             min: min,
