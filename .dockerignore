@@ -1,0 +1,6 @@
+.git
+**/__pycache__
+sender/
+sfu/
+**/monitorlogs/
+*.md

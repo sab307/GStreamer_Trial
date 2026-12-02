@@ -44,7 +44,13 @@ class VideoSenderApp:
     def __init__(self, args):
         self.args = args
         self.codec = args.codec.lower()
-        self.topics = args.topics
+        self.rtsp = {}   # stream name -> rtsp url (IP cameras, H.264 passthrough)
+        for item in (getattr(args, 'rtsp', None) or []):
+            name, _, url = item.partition('=')
+            if not name or not url:
+                raise SystemExit(f"--rtsp expects NAME=URL, got: {item!r}")
+            self.rtsp[name] = url
+        self.topics = args.topics if args.topics is not None else ([] if self.rtsp else ['/camera/front'])
         self.width = args.width
         self.height = args.height
         self.fps = args.fps
@@ -53,11 +59,14 @@ class VideoSenderApp:
         # Components
         self.pipelines: dict = {}
         self.pipeline_builders: dict = {}
-        self.webrtc_sender = WebRTCSender(self.signaling_url, sender_id="ros2_gst_sender")
+        self.sfu_url = getattr(args, "sfu", None)
+        self.whip_publishers: dict = {}
+        self.webrtc_sender = WebRTCSender(self.signaling_url, sender_id="ros2_gst_sender",
+                                          sfu_mode=bool(self.sfu_url))
         self.timestamp_tracker = TimestampTracker()
         self.ros2_bridge = ROS2CameraBridge(
             self.topics, self.width, self.height, simulate=args.simulate
-        )
+        ) if self.topics else None   # no ROS node when only IP cameras are used
 
         # GLib main loop for GStreamer
         self.glib_loop = GLib.MainLoop()
@@ -78,6 +87,16 @@ class VideoSenderApp:
         logger.info(f"Signaling:  {self.signaling_url}")
         logger.info(f"Transport:  GstWebRTC (webrtcbin)")
         logger.info("===============================")
+
+        for name, url in self.rtsp.items():
+            logger.info(f"Setting up IP-camera stream: {name}")
+            builder = GstPipelineBuilder(codec=self.codec, width=self.width,
+                                         height=self.height, fps=self.fps)
+            pipeline = builder.create_pipeline_rtsp(name, url)
+            builder.on_frame_timed = self._on_frame_timed
+            self.pipeline_builders[name] = builder
+            self.pipelines[name] = pipeline
+            self.webrtc_sender.register_pipeline(name, pipeline, builder)
 
         for topic in self.topics:
             stream_id = self._create_stream_id(topic)
@@ -138,6 +157,10 @@ class VideoSenderApp:
                         f"pkt={timing.get('pkt')}ms spl={timing.get('spl')}ms "
                         f"dc_open={any(key[1] == stream_id for key in self.webrtc_sender._dc_open)}")
 
+        if self.sfu_url:
+            self.webrtc_sender.relay_timing(timing)
+            return
+
         for receiver_id, open_stream_id in list(self.webrtc_sender._dc_open):
             if open_stream_id != stream_id:
                 continue
@@ -163,6 +186,9 @@ class VideoSenderApp:
 
         # Export thread->stream/receiver mapping for the separate monitor.py
         REGISTRY.start()
+        if getattr(self.args, 'diag', False):
+            from diag_stats import DiagStats
+            DiagStats(self.pipeline_builders).start()
 
         # Step 1: Set the event loop on webrtc_sender BEFORE starting pipelines.
         # GStreamer's on-negotiation-needed and on-ice-candidate fire from
@@ -178,11 +204,21 @@ class VideoSenderApp:
             builder.start()
             logger.info(f"Pipeline started for stream: {stream_id}")
 
+        # SFU mode: publish each stream to mediamtx (WHIP), with auto-retry.
+        if self.sfu_url:
+            from whip_publisher import WhipPublisher
+            for stream_id, builder in self.pipeline_builders.items():
+                pub = WhipPublisher(self.sfu_url, stream_id, builder)
+                self.whip_publishers[stream_id] = pub
+                pub.start()
+            logger.info(f"SFU mode: publishing {len(self.whip_publishers)} stream(s) to {self.sfu_url}")
+
         # Step 4: Create channels now that all dynamic branches are PLAYING.
         self.webrtc_sender.create_data_channels()
 
         # Step 5: Start ROS2 bridge (feeds frames into shared pipelines)
-        self.ros2_bridge.start()
+        if self.ros2_bridge:
+            self.ros2_bridge.start()
 
         # Step 5: Keep alive + periodic clock info
         while self.webrtc_sender._connected:
@@ -217,12 +253,16 @@ class VideoSenderApp:
         """Clean shutdown."""
         self._running = False
 
+        for pub in self.whip_publishers.values():
+            pub.stop()
+
         for stream_id, pipeline in self.pipelines.items():
             pipeline.set_state(Gst.State.NULL)
             logger.info(f"Pipeline stopped: {stream_id}")
 
         REGISTRY.stop()
-        self.ros2_bridge.shutdown()
+        if self.ros2_bridge:
+            self.ros2_bridge.shutdown()
         self.glib_loop.quit()
         logger.info("Shutdown complete")
 
@@ -246,8 +286,17 @@ Examples:
     )
     parser.add_argument(
         '--topics', '-t', type=str, nargs='+',
-        default=['/camera/front'],
-        help='ROS2 image topics to subscribe to'
+        default=None,
+        help='ROS2 image topics to subscribe to (default /camera/front unless --rtsp is used)'
+    )
+    parser.add_argument(
+        '--diag', action='store_true',
+        help='Diagnostic: log per-receiver RTCP loss/RTT/NACK stats every 10 s'
+    )
+    parser.add_argument(
+        '--rtsp', type=str, nargs='+', metavar='NAME=URL',
+        help='IP cameras: H.264 passthrough, e.g. cam1=rtsp://user:pass@192.168.1.20/stream1 '
+             '(needs --codec h264; use NAME=test:// for a built-in test source)'
     )
     parser.add_argument(
         '--signaling', '-s', type=str,
@@ -265,6 +314,11 @@ Examples:
     parser.add_argument(
         '--fps', '-f', type=int, default=30,
         help='Frames per second'
+    )
+    parser.add_argument(
+        '--sfu', default=None, metavar='URL',
+        help='Publish to an SFU (mediamtx) via WHIP instead of peer-to-peer, '
+             'e.g. http://server:8889'
     )
     parser.add_argument(
         '--simulate', action='store_true',

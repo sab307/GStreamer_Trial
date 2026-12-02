@@ -28,6 +28,7 @@ type Message struct {
 	Role          string      `json:"role,omitempty"`
 	ID            interface{} `json:"id,omitempty"`
 	Streams       []string    `json:"streams,omitempty"`
+	Mode          string      `json:"mode,omitempty"` // "sfu" when media goes through an SFU
 
 	// ICE server configuration (STUN/TURN) - sent from sender to receivers
 	IceServers json.RawMessage `json:"ice_servers,omitempty"`
@@ -89,6 +90,7 @@ func (h *Hub) RegisterClient(client *Client) {
 				Type:       "sender_joined",
 				SenderID:   client.ID,
 				Streams:    client.Streams,
+				Mode:       client.Mode,
 				IceServers: client.IceServers,
 			}
 			data, _ := json.Marshal(msg)
@@ -114,6 +116,7 @@ func (h *Hub) RegisterClient(client *Client) {
 				Type:       "sender_joined",
 				SenderID:   senderID,
 				Streams:    sender.Streams,
+				Mode:       sender.Mode,
 				IceServers: sender.IceServers,
 			}
 			data, _ := json.Marshal(msg)
@@ -167,6 +170,7 @@ func (h *Hub) RouteMessage(from *Client, rawMsg []byte) {
 	switch msg.Type {
 	case "register":
 		from.Streams = msg.Streams
+		from.Mode = msg.Mode
 		if msg.IceServers != nil {
 			from.IceServers = msg.IceServers
 		}
@@ -191,6 +195,13 @@ func (h *Hub) RouteMessage(from *Client, rawMsg []byte) {
 			// causing ICE to fail even on localhost.
 			replaced := h.replaceMdnsCandidate(from, rawMsg)
 			h.routeToSender(msg.SenderID, replaced)
+		}
+
+	case "frame_ts":
+		// SFU mode: per-frame sender timing, relayed to all browsers
+		// (peer-to-peer mode sends this over the WebRTC data channel).
+		if from.Role == "sender" {
+			h.routeToReceivers(rawMsg)
 		}
 
 	case "clock_sync_request":

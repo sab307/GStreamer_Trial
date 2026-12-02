@@ -1,0 +1,32 @@
+# mediamtx as a WebRTC SFU: the sender publishes each camera once (WHIP),
+# browsers watch it (WHEP). Media is forwarded, never transcoded.
+# Run:  docker compose -f sfu/docker-compose.yml up -d     (see sfu/README.md)
+
+logLevel: info
+
+# Only WebRTC is needed. Everything else is switched off to keep the
+# attack surface small (re-enable rtsp later if you pull IP cameras directly).
+rtsp: no
+rtmp: no
+hls: no
+srt: no
+api: no
+metrics: no
+playback: no
+
+webrtc: yes
+webrtcAddress: :8889            # HTTP endpoint for WHIP/WHEP
+webrtcLocalUDPAddress: :8189    # all ICE/media UDP on one port (open it in the firewall)
+webrtcLocalTCPAddress: :8189    # TCP fallback for networks that block UDP
+webrtcIPsFromInterfaces: yes
+
+# IMPORTANT on a public server: list the address browsers can reach, e.g.
+#   webrtcAdditionalHosts: [203.0.113.10]      or      [sfu.example.com]
+# Without it mediamtx advertises only its private interface IPs and viewers
+# outside that network cannot connect.
+webrtcAdditionalHosts: []
+
+# Dev setup: anyone who can reach the port may publish or watch.
+# Add `authInternalUsers` (see mediamtx docs) before exposing this publicly.
+paths:
+  all_others:

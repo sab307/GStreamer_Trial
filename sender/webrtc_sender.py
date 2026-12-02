@@ -35,8 +35,12 @@ class WebRTCSender:
     Handles signaling via WebSocket and timestamp data channels.
     """
 
-    def __init__(self, signaling_url: str, sender_id: str = "ros2_sender"):
+    def __init__(self, signaling_url: str, sender_id: str = "ros2_sender",
+                 sfu_mode: bool = False):
         self.signaling_url = signaling_url
+        # SFU mode: media goes to mediamtx (whip_publisher.py); this class only
+        # does signaling registration, clock sync and timing relay.
+        self.sfu_mode = sfu_mode
         self.sender_id = sender_id
         self.ws: Optional[websockets.WebSocketClientProtocol] = None
         self.pipelines: Dict[str, Gst.Pipeline] = {}
@@ -109,6 +113,7 @@ class WebRTCSender:
                 "role": "sender",
                 "id": self.sender_id,
                 "streams": list(self.pipelines.keys()),
+                "mode": "sfu" if self.sfu_mode else "p2p",
             }))
 
             # Flush any ICE candidates queued before connection was ready
@@ -140,7 +145,8 @@ class WebRTCSender:
                 elif msg_type == "receiver_joined":
                     receiver_id = msg.get('id', '')
                     logger.info(f"Receiver joined: {receiver_id}")
-                    await self._add_receiver(receiver_id)
+                    if not self.sfu_mode:
+                        await self._add_receiver(receiver_id)
                 elif msg_type == "receiver_left":
                     receiver_id = msg.get('id', '') if isinstance(msg.get('id'), str) else str(msg.get('id', ''))
                     logger.info(f"Receiver left: {receiver_id}")
@@ -408,6 +414,11 @@ class WebRTCSender:
                 dc.emit('send-string', msg)
             except Exception as e:
                 logger.debug(f"Failed to send timestamp for {stream_id}: {e}")
+
+    def relay_timing(self, timing: dict):
+        """SFU mode: per-frame timing goes to browsers via the signaling server."""
+        if self._connected:
+            self._send_signaling(json.dumps(timing))
 
     def send_clock_info(self, receiver_id: Optional[str] = None, stream_id: Optional[str] = None):
         """Send clock offset info over data channel."""
