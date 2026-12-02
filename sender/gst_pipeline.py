@@ -99,6 +99,7 @@ class GstPipelineBuilder:
         self.stream_id = None
         self.pipeline = None
         self.appsrc = None
+        self.encoder = None   # x264/vp8 element; None for IP-camera passthrough
         self.rtp_tee = None
         self.receiver_branches = {}
         self._branch_sequence = 0
@@ -184,6 +185,7 @@ class GstPipelineBuilder:
         self.appsrc = self.pipeline.get_by_name(f"source_{stream_id}")
         self.rtp_tee = self.pipeline.get_by_name(f"rtp_tee_{stream_id}")
         encoder = self.pipeline.get_by_name(f"encoder_{stream_id}")
+        self.encoder = encoder
         payloader = self.pipeline.get_by_name(f"payloader_{stream_id}")
 
         if not self.appsrc:
@@ -364,6 +366,17 @@ class GstPipelineBuilder:
         src.set_state(Gst.State.NULL)
         src.set_state(Gst.State.PLAYING)
         return False   # one-shot GLib timeout
+
+    def set_bitrate_kbps(self, kbps: int):
+        """Change the encoder bitrate while running. No-op without an encoder."""
+        if self.encoder is None:
+            return
+        prop = "target-bitrate" if self.codec in ("vp8", "vp9") else "bitrate"
+        val = kbps * 1000 if prop == "target-bitrate" else kbps      # vpXenc: bit/s, x26Xenc: kbit/s
+        try:
+            self.encoder.set_property(prop, val)
+        except Exception as e:
+            logger.warning(f"Could not set bitrate {kbps} kbps: {e}")
 
     def add_receiver_branch(self, receiver_id: str):
         """Attach an isolated queue and webrtcbin to the shared RTP tee."""

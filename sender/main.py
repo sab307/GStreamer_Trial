@@ -110,6 +110,7 @@ class VideoSenderApp:
                 fps=self.fps
             )
             pipeline = builder.create_pipeline(stream_id)
+            builder.set_bitrate_kbps(self.args.bitrate_kbps)   # fixed rate, or the adaptive ceiling
             self.pipeline_builders[stream_id] = builder
             self.pipelines[stream_id] = pipeline
 
@@ -186,9 +187,12 @@ class VideoSenderApp:
 
         # Export thread->stream/receiver mapping for the separate monitor.py
         REGISTRY.start()
-        if getattr(self.args, 'diag', False):
-            from diag_stats import DiagStats
-            DiagStats(self.pipeline_builders).start()
+        # Bitrate controller: adaptive changes it, fixed only logs it every 10 s.
+        from bitrate_control import AdaptiveBitrate
+        self.abr = AdaptiveBitrate(self.pipeline_builders, self.args.bitrate_kbps,
+                                   self.args.min_bitrate_kbps,
+                                   adapt=(self.args.bitrate == 'adaptive'))
+        self.abr.start()
 
         # Step 1: Set the event loop on webrtc_sender BEFORE starting pipelines.
         # GStreamer's on-negotiation-needed and on-ice-candidate fire from
@@ -253,6 +257,8 @@ class VideoSenderApp:
         """Clean shutdown."""
         self._running = False
 
+        if getattr(self, 'abr', None):
+            self.abr.stop()
         for pub in self.whip_publishers.values():
             pub.stop()
 
@@ -290,8 +296,18 @@ Examples:
         help='ROS2 image topics to subscribe to (default /camera/front unless --rtsp is used)'
     )
     parser.add_argument(
-        '--diag', action='store_true',
-        help='Diagnostic: log per-receiver RTCP loss/RTT/NACK stats every 10 s'
+        '--bitrate', choices=['fixed', 'adaptive'], default='fixed',
+        help='fixed: every stream encodes at --bitrate-kbps. adaptive: starts at --bitrate-kbps, '
+             'lowers it on packet loss / high RTT (down to --min-bitrate-kbps) and raises it again '
+             'when the link is clean. Camera (ROS) streams only, not --rtsp passthrough.'
+    )
+    parser.add_argument(
+        '--bitrate-kbps', type=int, default=2000, metavar='KBPS',
+        help='Encoder bitrate per stream in kbit/s (fixed), or the maximum for adaptive (default 2000)'
+    )
+    parser.add_argument(
+        '--min-bitrate-kbps', type=int, default=300, metavar='KBPS',
+        help='Lowest bitrate adaptive mode may go down to (default 300)'
     )
     parser.add_argument(
         '--rtsp', type=str, nargs='+', metavar='NAME=URL',
